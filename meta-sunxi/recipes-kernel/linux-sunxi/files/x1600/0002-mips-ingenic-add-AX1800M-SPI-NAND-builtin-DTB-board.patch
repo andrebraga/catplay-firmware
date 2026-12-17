@@ -1,0 +1,29 @@
+Subject: [PATCH] MIPS: Ingenic: add builtin-DTB board for AX1800M SPI-NAND
+Upstream-Status: Inappropriate [board-specific C2A integration]
+
+The Carlinkit AX1800 SPI-NAND revision boots through the vendor SPL's
+legacy-uImage bootm, which passes no FDT to the kernel. Link the board DTB
+into the kernel instead: add the machine option and its dtb target.
+
+diff --git a/arch/mips/ingenic/Kconfig b/arch/mips/ingenic/Kconfig
+--- a/arch/mips/ingenic/Kconfig
++++ b/arch/mips/ingenic/Kconfig
+@@ -44,6 +44,10 @@
+ 	bool "Carlinkit Mini Ultra AX1800M (external FDT)"
+ 	select MACH_X1600
+ 
++config X1600_AX1800M_NAND
++	bool "Carlinkit Mini Ultra AX1800M, SPI-NAND (builtin DTB)"
++	select MACH_X1600
++
+ config X1830_CU1830_NEO
+ 	bool "YSH & ATIL CU1830 Module with Neo backplane"
+ 	select MACH_X1830
+diff --git a/arch/mips/boot/dts/ingenic/Makefile b/arch/mips/boot/dts/ingenic/Makefile
+--- a/arch/mips/boot/dts/ingenic/Makefile
++++ b/arch/mips/boot/dts/ingenic/Makefile
+@@ -5,3 +5,4 @@
+ dtb-$(CONFIG_JZ4780_CI20)	+= ci20.dtb
+ dtb-$(CONFIG_X1000_CU1000_NEO)	+= cu1000-neo.dtb
+ dtb-$(CONFIG_X1830_CU1830_NEO)	+= cu1830-neo.dtb
++dtb-$(CONFIG_X1600_AX1800M_NAND)	+= x1600-aic8800d80-nand.dtb

@@ -153,6 +153,30 @@ SRC_URI:append = " \
 "
 
 SRC_URI:append:x1600-aic8800d80 = " file://x1600-aic8800d80_defconfig"
+SRC_URI:append:x1600-aic8800d80-nand = " file://x1600-aic8800d80-nand_defconfig"
+
+# Builtin-DTB boot for the SPI-NAND twin. The vendor SPL does a legacy-uImage
+# bootm with no FDT handoff, so the board tree is linked into the kernel
+# instead of passed in a FIT. The patches add the board Kconfig option and
+# dtb target; the task below installs the board DTS into the kernel tree and
+# bakes the machine command line (root=.../mtdblock_bbt_ro2, console=ttyS2)
+# into chosen/bootargs, which CONFIG_MIPS_CMDLINE_FROM_DTB reads.
+SRC_URI:append:x1600-aic8800d80-nand = " \
+    file://x1600/0002-mips-ingenic-add-AX1800M-SPI-NAND-builtin-DTB-board.patch \
+    file://x1600/0003-misc-add-Carlinkit-AX1800-SPL-boot-confirmation.patch \
+    file://arch/mips/boot/dts/ingenic/x1600-aic8800d80-nand.dts;subdir=. \
+"
+
+do_install_x1600_nand_dts() {
+    if [ "${MACHINE}" != "x1600-aic8800d80-nand" ]; then
+        return 0
+    fi
+    dts="arch/mips/boot/dts/ingenic/x1600-aic8800d80-nand.dts"
+    install -Dm0644 "${UNPACKDIR}/${dts}" "${S}/${dts}"
+    sed -i "s|@C2A_APPEND@|${C2A_APPEND}|g" "${S}/${dts}"
+}
+do_install_x1600_nand_dts[vardeps] += "C2A_APPEND"
+addtask install_x1600_nand_dts after do_patch before do_configure
 
 # Enable ARM32 LTO before the final Anyka patch group.
 SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"
