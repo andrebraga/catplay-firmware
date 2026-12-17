@@ -1,1 +1,8 @@
 /build/
+__pycache__/
+*.pyc
+*.profdata
+*.profraw
+.helix/
+meta-catplay/recipes-apps/aac-bench/files/bench_fdk
+meta-catplay/recipes-apps/aac-bench/files/bench_helix

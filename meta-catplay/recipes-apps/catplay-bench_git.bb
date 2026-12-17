@@ -8,6 +8,16 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
 S = "${UNPACKDIR}"
 
+CARGO_TARGET_DIR_PERSIST = "${TOPDIR}/cargo-target-cache/${PN}"
+export CARGO_TARGET_DIR = "${CARGO_TARGET_DIR_PERSIST}"
+do_compile:prepend() {
+    mkdir -p ${CARGO_TARGET_DIR_PERSIST} ${B}
+    if [ ! -L ${B}/target ]; then
+        rm -rf ${B}/target
+        ln -sfn ${CARGO_TARGET_DIR_PERSIST} ${B}/target
+    fi
+}
+
 CARGO_SRC_DIR = "core/catplay_hap"
 DEPENDS += "openssl-slim"
 

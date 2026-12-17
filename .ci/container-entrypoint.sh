@@ -17,7 +17,7 @@ fi
 # Only the Docker volume is prepared here.  /workdir and /config are bind
 # mounts and are deliberately never modified by the privileged setup phase.
 install -d -o "${LOCAL_UID}" -g "${LOCAL_GID}" \
-    /cache/build /cache/build/downloads /cache/build/sstate-cache "${HOME}"
+    /cache /cache/build /cache/build/downloads /cache/build/sstate-cache "${HOME}"
 touch /cache/.catplay-build.lock
 chown "${LOCAL_UID}:${LOCAL_GID}" /cache/.catplay-build.lock
 if [[ -e /cache/.catplay-operation ]]; then

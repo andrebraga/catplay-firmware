@@ -1,0 +1,188 @@
+From 0d66d296c8b1c409be7be8ee38984ac4074b337f Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9=20Braga?= <noreply@local>
+Date: Sat, 12 Dec 2026 02:28:42 +0000
+Subject: [PATCH] libFDK/scale: MXU1 overrides for XBurst1 (X1600)
+Upstream-Status: Inappropriate [embedded specific]
+
+Adds 2-way SIMD paths for FIXP_DBL scaleValues and scaleValuesSaturate
+under __mips_mxu, using jzmedia.h inline-asm macros:
+
+  - scaleValues(FIXP_DBL*,len,sf): dual D32SLLV / D32SARV shift
+  - scaleValues(FIXP_DBL*,const FIXP_DBL*,len,sf): same, src->dst
+  - scaleValuesSaturate(FIXP_DBL*,len,sf): dual D32SARV + S32MAX clamp
+    on the right-shift path (common case). Left-shift falls back to
+    scalar since MXU1 has no saturating left shift and headroom check
+    does not SIMD cleanly.
+  - scaleValuesSaturate(FIXP_DBL*,const FIXP_DBL*,len,sf): mirror.
+
+All overrides gated on defined(__mips_mxu) && !defined(__mips16). The
+existing __mips_dsp block is untouched.
+---
+ libFDK/src/mips/scale_mips.cpp | 154 +++++++++++++++++++++++++++++++++
+ 1 file changed, 154 insertions(+)
+
+diff --git a/libFDK/src/mips/scale_mips.cpp b/libFDK/src/mips/scale_mips.cpp
+index ff295d9..664cc3b 100644
+--- a/libFDK/src/mips/scale_mips.cpp
++++ b/libFDK/src/mips/scale_mips.cpp
+@@ -131,3 +131,157 @@ INT getScalefactor(const FIXP_DBL *vector, /*!< Pointer to input vector */
+ #endif
+ 
+ #endif /*__mips_dsp */
++
++/* ---------- Ingenic XBurst MXU1 overrides (X1600) ---------- */
++#if defined(__mips_mxu) && !defined(__mips16)
++
++#include <jzmedia.h>
++
++/* Non-saturating scaleValues: FIXP_DBL in-place */
++#ifndef FUNCTION_scaleValues_DBL
++#define FUNCTION_scaleValues_DBL
++SCALE_INLINE
++void scaleValues(FIXP_DBL *vector, INT len, INT scalefactor) {
++  if (scalefactor == 0) return;
++  INT i = 0;
++  if (scalefactor > 0) {
++    while (i + 2 <= len) {
++      FIXP_DBL *p = &vector[i];
++      S32LDD(xr1, p, 0);
++      S32LDD(xr2, p, 4);
++      D32SLLV(xr1, xr2, scalefactor);
++      S32STD(xr1, p, 0);
++      S32STD(xr2, p, 4);
++      i += 2;
++    }
++    for (; i < len; i++) vector[i] <<= scalefactor;
++  } else {
++    INT rshift = -scalefactor;
++    while (i + 2 <= len) {
++      FIXP_DBL *p = &vector[i];
++      S32LDD(xr1, p, 0);
++      S32LDD(xr2, p, 4);
++      D32SARV(xr1, xr2, rshift);
++      S32STD(xr1, p, 0);
++      S32STD(xr2, p, 4);
++      i += 2;
++    }
++    for (; i < len; i++) vector[i] >>= rshift;
++  }
++}
++#endif
++
++/* Non-saturating scaleValues: FIXP_DBL src -> FIXP_DBL dst */
++#ifndef FUNCTION_scaleValues_DBLDBL
++#define FUNCTION_scaleValues_DBLDBL
++SCALE_INLINE
++void scaleValues(FIXP_DBL *dst, const FIXP_DBL *src, INT len, INT scalefactor) {
++  if (scalefactor == 0) {
++    FDKmemmove(dst, src, len * sizeof(FIXP_DBL));
++    return;
++  }
++  INT i = 0;
++  if (scalefactor > 0) {
++    while (i + 2 <= len) {
++      S32LDD(xr1, src, 0);
++      S32LDD(xr2, src, 4);
++      D32SLLV(xr1, xr2, scalefactor);
++      S32STD(xr1, dst, 0);
++      S32STD(xr2, dst, 4);
++      src += 2; dst += 2; i += 2;
++    }
++    for (; i < len; i++) *dst++ = *src++ << scalefactor;
++  } else {
++    INT rshift = -scalefactor;
++    while (i + 2 <= len) {
++      S32LDD(xr1, src, 0);
++      S32LDD(xr2, src, 4);
++      D32SARV(xr1, xr2, rshift);
++      S32STD(xr1, dst, 0);
++      S32STD(xr2, dst, 4);
++      src += 2; dst += 2; i += 2;
++    }
++    for (; i < len; i++) *dst++ = *src++ >> rshift;
++  }
++}
++#endif
++
++/* Saturating scaleValuesSaturate: FIXP_DBL in-place.
++ * Right-shift path is 2-way SIMD (no overflow possible, just clamp to MIN+1).
++ * Left-shift falls back to scalar (saturated left shift needs per-element
++ * overflow check that doesn't map cleanly to MXU1 ops). */
++#ifndef FUNCTION_scaleValuesSaturate_DBL
++#define FUNCTION_scaleValuesSaturate_DBL
++SCALE_INLINE
++void scaleValuesSaturate(FIXP_DBL *vector, INT len, INT scalefactor) {
++  if (scalefactor == 0) return;
++  scalefactor = fixmax_I(fixmin_I(scalefactor, (INT)DFRACT_BITS - 1),
++                         (INT) - (DFRACT_BITS - 1));
++  INT i = 0;
++  if (scalefactor < 0) {
++    INT rshift = -scalefactor;
++    const FIXP_DBL minp1 = (FIXP_DBL)MINVAL_DBL + (FIXP_DBL)1;
++    S32I2M(xr3, minp1);
++    while (i + 2 <= len) {
++      FIXP_DBL *p = &vector[i];
++      S32LDD(xr1, p, 0);
++      S32LDD(xr2, p, 4);
++      D32SARV(xr1, xr2, rshift);
++      S32MAX(xr1, xr1, xr3);
++      S32MAX(xr2, xr2, xr3);
++      S32STD(xr1, p, 0);
++      S32STD(xr2, p, 4);
++      i += 2;
++    }
++    for (; i < len; i++) {
++      FIXP_DBL v = vector[i] >> rshift;
++      vector[i] = (v > minp1) ? v : minp1;
++    }
++  } else {
++    for (; i < len; i++) {
++      vector[i] = scaleValueSaturate(vector[i], scalefactor);
++    }
++  }
++}
++#endif
++
++/* Saturating scaleValuesSaturate: FIXP_DBL src -> FIXP_DBL dst. Same strategy. */
++#ifndef FUNCTION_scaleValuesSaturate_DBL_DBL
++#define FUNCTION_scaleValuesSaturate_DBL_DBL
++SCALE_INLINE
++void scaleValuesSaturate(FIXP_DBL *dst, const FIXP_DBL *src, INT len,
++                         INT scalefactor) {
++  if (scalefactor == 0) {
++    FDKmemmove(dst, src, len * sizeof(FIXP_DBL));
++    return;
++  }
++  scalefactor = fixmax_I(fixmin_I(scalefactor, (INT)DFRACT_BITS - 1),
++                         (INT) - (DFRACT_BITS - 1));
++  INT i = 0;
++  if (scalefactor < 0) {
++    INT rshift = -scalefactor;
++    const FIXP_DBL minp1 = (FIXP_DBL)MINVAL_DBL + (FIXP_DBL)1;
++    S32I2M(xr3, minp1);
++    while (i + 2 <= len) {
++      S32LDD(xr1, src, 0);
++      S32LDD(xr2, src, 4);
++      D32SARV(xr1, xr2, rshift);
++      S32MAX(xr1, xr1, xr3);
++      S32MAX(xr2, xr2, xr3);
++      S32STD(xr1, dst, 0);
++      S32STD(xr2, dst, 4);
++      src += 2; dst += 2; i += 2;
++    }
++    for (; i < len; i++) {
++      FIXP_DBL v = *src++ >> rshift;
++      *dst++ = (v > minp1) ? v : minp1;
++    }
++  } else {
++    for (; i < len; i++) {
++      *dst++ = scaleValueSaturate(*src++, scalefactor);
++    }
++  }
++}
++#endif
++
++#endif /* __mips_mxu */
+-- 
+2.56.1
+
