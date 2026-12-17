@@ -11,6 +11,16 @@ impl Watchdog {
         SmallFd::open_writeonly("/dev/watchdog0").map(|fd| Self { fd })
     }
 
+    /// WDIOC_SETTIMEOUT; returns the timeout the driver actually set.
+    pub fn set_timeout(&self, secs: libc::c_int) -> Result<libc::c_int, &'static str> {
+        const WDIOC_SETTIMEOUT: libc::Ioctl = libc::_IOWR::<libc::c_int>(b'W' as u32, 6);
+        let mut value = secs;
+        if unsafe { libc::ioctl(self.fd.raw_fd(), WDIOC_SETTIMEOUT, &mut value) } < 0 {
+            return Err("WDIOC_SETTIMEOUT failed");
+        }
+        Ok(value)
+    }
+
     pub fn feed(&self) -> Result<(), &'static str> {
         // Any nonempty write feeds the Linux watchdog. Avoid the magic-close byte 'V'.
         loop {

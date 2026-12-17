@@ -5,6 +5,16 @@ LIC_FILES_CHKSUM = "file://${COMMON_LICENSE_DIR}/GPL-2.0-only;md5=801f80980d171d
 FILESEXTRAPATHS:prepend := "${THISDIR}:"
 S = "${UNPACKDIR}"
 
+CARGO_TARGET_DIR_PERSIST = "${TOPDIR}/cargo-target-cache/${PN}"
+export CARGO_TARGET_DIR = "${CARGO_TARGET_DIR_PERSIST}"
+do_compile:prepend() {
+    mkdir -p ${CARGO_TARGET_DIR_PERSIST} ${B}
+    if [ ! -L ${B}/target ]; then
+        rm -rf ${B}/target
+        ln -sfn ${CARGO_TARGET_DIR_PERSIST} ${B}/target
+    fi
+}
+
 SRC_URI += "\
     file://src/imx/mod.rs \
     file://src/imx/boot.rs \
@@ -39,6 +49,7 @@ SRC_URI += "\
     file://src/watchdog.rs \
     \
     file://src/boot/boot_params.rs \
+    file://src/boot/boot_confirm.rs \
     file://src/boot/boot_persist.rs \
     file://src/boot/persist_config.rs \
     file://src/boot/catplay/catplay_boot.rs \

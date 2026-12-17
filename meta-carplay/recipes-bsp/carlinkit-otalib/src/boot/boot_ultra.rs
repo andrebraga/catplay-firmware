@@ -3,6 +3,7 @@ use core::time::Duration;
 use crate::{
     Flash, SystemUtil,
     boot::{
+        boot_confirm::BootConfirm,
         boot_params::BootParams,
         boot_persist::{mount_persist_overlays, mount_persist_with_fallback},
         boot_platform::{BootPlatform, BootTarget},
@@ -25,9 +26,19 @@ pub struct BootUltra(());
 
 impl BootUltra {
     pub fn boot_early() {
-        Watchdog::start_best_effort();
-
         let params = BootParams::load();
+        if BootConfirm::available() {
+            // AX1800 vendor SPL A/B protocol: feed only while this boot proves
+            // itself healthy, then confirm it (see boot_confirm.rs).
+            let (udc, role_switch) = params
+                .hardware()
+                .map(|h| (h.main_udc.as_str(), h.main_role_switch.as_str()))
+                .unwrap_or(("", ""));
+            BootConfirm::start(udc, role_switch);
+        } else {
+            Watchdog::start_best_effort();
+        }
+
         let platform = BootPlatform::detect();
         dmesg!("[boot] Platform: {platform:?}");
         let boot = match platform.params(&params) {

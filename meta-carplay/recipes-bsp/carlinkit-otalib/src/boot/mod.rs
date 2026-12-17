@@ -2,6 +2,7 @@ pub mod catplay;
 pub mod hostapd;
 
 mod boot_params;
+pub mod boot_confirm;
 pub mod boot_persist;
 pub mod boot_platform;
 pub mod boot_radio;
