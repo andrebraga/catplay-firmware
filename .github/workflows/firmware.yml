@@ -13,6 +13,10 @@ on:
         description: Build x1600-aic8800d80 and recovery
         type: boolean
         default: false
+      machine-x1600-aic8800d80-nand:
+        description: Build x1600-aic8800d80-nand
+        type: boolean
+        default: false
       machine-v821b-aic8800d80:
         description: Build v821b-aic8800d80 and recovery
         type: boolean
@@ -90,6 +94,7 @@ jobs:
             {
               "ak3918av130-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-ak3918av130-aic8800d80 }},
               "x1600-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-x1600-aic8800d80 }},
+              "x1600-aic8800d80-nand": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-x1600-aic8800d80-nand }},
               "v821b-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-aic8800d80 }},
               "v821b-rtl8733bs": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v821b-rtl8733bs }},
               "v851s3-aic8800d80": ${{ github.event_name != 'workflow_dispatch' || inputs.machine-v851s3-aic8800d80 }},
@@ -98,8 +103,9 @@ jobs:
         run: |
           machines=$(jq -ce '
             [to_entries[] | select(.value == true) | .key]
+            | map(if . == "x1600-aic8800d80-nand" then [.] else [. + "-recov", .] end)
+            | add // []
             | sort
-            | map([. + "-recov", .]) | add // []
             | if length > 0 then . else error("Select at least one firmware machine") end
           ' <<< "$MACHINE_SELECTION")
           printf 'machines=%s\n' "$machines" >> "$GITHUB_OUTPUT"
