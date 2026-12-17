@@ -15,22 +15,28 @@ struct UbiAttachReq {
 }
 
 fn persist_mtd_number(table: &str) -> Result<i32, &'static str> {
-    let mut found = None;
+    // Prefer "persist"; fall back to "userdata", the vendor name for the
+    // mutable UBIFS area on the AX1800 NAND. Preferring avoids a duplicate
+    // error where both exist.
+    let mut persist = None;
+    let mut userdata = None;
     for line in table.lines() {
         let Some((entry, name)) = line.split_once('"') else { continue };
-        if name.trim_end().strip_suffix('"') != Some("persist") {
-            continue;
-        }
+        let slot = match name.trim_end().strip_suffix('"') {
+            Some("persist") => &mut persist,
+            Some("userdata") => &mut userdata,
+            _ => continue,
+        };
         let number = entry.split_once(':')
             .and_then(|(device, _)| device.strip_prefix("mtd"))
             .and_then(|number| number.parse::<i32>().ok())
             .filter(|number| *number >= 0)
             .ok_or("invalid persist MTD number")?;
-        if found.replace(number).is_some() {
+        if slot.replace(number).is_some() {
             return Err("multiple persist MTD partitions");
         }
     }
-    found.ok_or("persist MTD partition not found")
+    persist.or(userdata).ok_or("persist MTD partition not found")
 }
 
 fn find_persist_mtd() -> Result<i32, &'static str> {
@@ -66,8 +72,9 @@ fn ubi_mount_source(mtd_num: i32) -> Result<(CString<64>, Option<i32>), &'static
             let _ = SystemUtil::modprobe("ubi");
             let ctrl = SmallFd::open("/dev/ubi_ctrl")?;
             let mut request = UbiAttachReq { ubi_num: -1, mtd_num, ..Default::default() };
-            let attach = ((1u32 << 30) | ((core::mem::size_of::<UbiAttachReq>() as u32) << 16)
-                | (b'o' as u32) << 8 | 64) as libc::Ioctl;
+            // UBI_IOCATT = _IOW('o', 64, struct ubi_attach_req); via libc so the
+            // _IOC encoding matches the target (MIPS differs from asm-generic).
+            let attach = libc::_IOW::<UbiAttachReq>(b'o' as u32, 64);
             if unsafe { libc::ioctl(ctrl.raw_fd(), attach, &mut request) } < 0 {
                 dmesg!("[boot] UBI attach failed for mtd{mtd_num}, errno {}", unsafe { *libc::__errno_location() });
                 return Err("UBI attach failed");
@@ -93,13 +100,21 @@ pub fn mount_persist_with_fallback() -> Result<(), &'static str> {
         }
 
         dmesg!("[boot] Failed to mount /persist: {err}; mounting temporary tmpfs (c2a_no_ovl)");
-        mount_persist_source(c"tmpfs", c"tmpfs")?;
+        // Ephemeral fallback: mount straight onto /persist.
+        mount_persist_source(c"tmpfs", c"tmpfs", c"/persist")?;
     }
     Ok(())
 }
 
+/// The whole mutable volume (vendor UBIFS "user_data" on the AX1800 NAND)
+/// mounts here; CatPlay uses only a subdirectory of it.
+const PERSIST_DEV: &str = "/run/persist-dev";
+/// CatPlay's subdirectory of that volume; the vendor's files stay at the root,
+/// unseen from /persist.
+const PERSIST_SUBDIR: &str = "catplay";
+
 pub fn mount_persist() -> Result<(), &'static str> {
-    let _ = SystemUtil::mkdir_if_missing("/persist");
+    let _ = SystemUtil::mkdir_if_missing(PERSIST_DEV);
     let mtd_num = find_persist_mtd()?;
     if let Err(err) = mount_persist_ubifs(mtd_num) {
         dmesg!("[boot] UBIFS persist probe failed: {err}; trying JFFS2 on mtd{mtd_num}");
@@ -109,23 +124,31 @@ pub fn mount_persist() -> Result<(), &'static str> {
             .map_err(|_| "mount source path too long")?;
         let mut source = CString::<64>::new();
         source.extend_from_bytes(path.as_bytes()).map_err(|_| "mount source path too long")?;
-        mount_persist_source(&source, c"jffs2")?;
+        mount_persist_source(&source, c"jffs2", c"/run/persist-dev")?;
     }
-    Ok(())
+    bind_catplay_subdir()
+}
+
+/// Bind the CatPlay subdirectory of the mounted volume onto /persist.
+fn bind_catplay_subdir() -> Result<(), &'static str> {
+    let sub = heapless::format!(64; "{PERSIST_DEV}/{PERSIST_SUBDIR}")
+        .map_err(|_| "persist subdir path too long")?;
+    let _ = SystemUtil::mkdir_if_missing(&sub);
+    let _ = SystemUtil::mkdir_if_missing("/persist");
+    SystemUtil::mount_bind(&sub, "/persist").map_err(|_| "bind /persist failed")
 }
 
 fn mount_persist_ubifs(mtd_num: i32) -> Result<(), &'static str> {
     let _ = SystemUtil::modprobe("ubifs");
     let (source, attached) = ubi_mount_source(mtd_num)?;
-    let result = mount_persist_source(&source, c"ubifs");
+    let result = mount_persist_source(&source, c"ubifs", c"/run/persist-dev");
     if result.is_err()
         && let Some(mut number) = attached
     {
         // Release only the attachment created by this probe before trying JFFS2.
-        // Linux UBI_IOCDET = _IOW('o', 65, __s32).
+        // UBI_IOCDET = _IOW('o', 65, __s32).
         let ctrl = SmallFd::open("/dev/ubi_ctrl")?;
-        let detach = ((1u32 << 30) | ((core::mem::size_of::<i32>() as u32) << 16)
-            | (b'o' as u32) << 8 | 65) as libc::Ioctl;
+        let detach = libc::_IOW::<i32>(b'o' as u32, 65);
         if unsafe { libc::ioctl(ctrl.raw_fd(), detach, &mut number) } < 0 {
             dmesg!("[boot] Failed to detach ubi{number} after unsuccessful persist probe");
             return Err("UBI detach failed");
@@ -134,10 +157,14 @@ fn mount_persist_ubifs(mtd_num: i32) -> Result<(), &'static str> {
     result
 }
 
-fn mount_persist_source(source: &core::ffi::CStr, fs_type: &core::ffi::CStr) -> Result<(), &'static str> {
-    let _ = SystemUtil::mkdir_if_missing("/persist");
+fn mount_persist_source(
+    source: &core::ffi::CStr,
+    fs_type: &core::ffi::CStr,
+    target: &core::ffi::CStr,
+) -> Result<(), &'static str> {
+    let _ = SystemUtil::mkdir_if_missing(target.to_str().unwrap_or("/persist"));
     dmesg!("[boot] Starting persist mount ({fs_type:?})");
-    let ret = unsafe { libc::mount(source.as_ptr(), c"/persist".as_ptr(), fs_type.as_ptr(), 0, core::ptr::null()) };
+    let ret = unsafe { libc::mount(source.as_ptr(), target.as_ptr(), fs_type.as_ptr(), 0, core::ptr::null()) };
     dmesg!("[boot] Finished persist mount ({fs_type:?})");
     if ret == 0 { Ok(()) } else { Err("mount persist failed") }
 }
@@ -168,10 +195,25 @@ mod tests {
     }
 
     #[test]
+    fn persist_falls_back_to_userdata_but_prefers_persist() {
+        // AX1800 NAND: only "userdata" exists; it is the persist UBIFS area.
+        assert_eq!(
+            persist_mtd_number("mtd6: 05300000 00020000 \"userdata\"\n"),
+            Ok(6)
+        );
+        // If both exist, "persist" wins and there is no duplicate error.
+        assert_eq!(
+            persist_mtd_number(
+                "mtd6: 05300000 00020000 \"userdata\"\nmtd7: 00100000 00020000 \"persist\"\n"
+            ),
+            Ok(7)
+        );
+    }
+
+    #[test]
     fn persist_lookup_rejects_missing_ambiguous_or_invalid_partition() {
         for table in [
             "dev: size erasesize name\n",
-            "mtd3: 1000 1000 \"userdata\"\n",
             "mtd3: 1000 1000 \"persist-backup\"\n",
             "mtd3: 1000 1000 \"persist\"\nmtd4: 1000 1000 \"persist\"\n",
             "mtd-1: 1000 1000 \"persist\"\n",
