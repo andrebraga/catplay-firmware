@@ -69,6 +69,32 @@ dongle into a Linux machine and run `journalctl -kf` (or
 followed by a re-enumeration with that firmware's gadget identity. CatPlay's
 Wi-Fi AP showing up (or the vendor's coming back) is the second signal.
 
+## Getting a shell on the vendor firmware (slot B)
+
+The vendor firmware runs a Wi-Fi AP named `VehiConn_DDA2` (password
+`12345678`, dongle at `192.168.50.100`). Connect the workstation to it,
+then start `adbd` on the dongle through the web UI's filename handling:
+
+```sh
+curl --max-time 6 'http://192.168.50.100/cgi-bin/submition.cgi?filename=a;adbd&'
+adb kill-server
+adb connect 192.168.50.100:5555
+```
+
+The HTTP request is dropped by the server after it forks `adbd`, so an
+empty reply is expected; `adb connect` must follow within a few seconds.
+`adbd` does not survive a reset, so re-run the injection after every boot
+into slot B. Push the bundle and start the trial from the adb shell:
+
+```sh
+adb shell 'rm -rf /tmp/cpb; mkdir -p /tmp/cpb'
+for f in uImage rootfs.erofs SHA256SUMS slotA.expect \
+         ax1800-trial-install.sh ax1800-set-slot.sh; do
+    adb push "$BUNDLE/$f" /tmp/cpb/$f
+done
+adb shell 'chmod +x /tmp/cpb/*.sh; sh /tmp/cpb/ax1800-trial-install.sh /tmp/cpb'
+```
+
 ## Procedure
 
 1. Build: `virtual/kernel` and `c2a-initrd-image` for `x1600-aic8800d80-nand`.
