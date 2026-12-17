@@ -153,6 +153,67 @@ SRC_URI:append = " \
 "
 
 SRC_URI:append:x1600-aic8800d80 = " file://x1600-aic8800d80_defconfig"
+SRC_URI:append:x1600-aic8800d80-nand = " file://x1600-aic8800d80-nand_defconfig"
+
+# B1: builtin-DTB boot for the SPI-NAND twin. The vendor U-Boot does a
+# legacy-uImage bootm with no FDT handoff, so the board tree is linked into
+# the kernel instead of ridden in on a FIT. Install the NAND board DTS into
+# the kernel's dts dir, wire a Kconfig board + Makefile dtb target, and bake
+# the machine's command line (root=.../mtdblock_bbt_ro2, console=ttyS2) into
+# chosen/bootargs since CONFIG_MIPS_CMDLINE_FROM_DTB reads it from the DTB.
+SRC_URI:append:x1600-aic8800d80-nand = " file://arch/mips/boot/dts/ingenic/x1600-aic8800d80-nand.dts;subdir=."
+# CPSPR boot-confirm interface for the vendor SPL's A/B fallback (/sys/bus/platform/devices/10000034.spl-boot).
+SRC_URI:append:x1600-aic8800d80-nand = " file://x1600/0002-misc-add-Carlinkit-AX1800-SPL-boot-confirmation.patch"
+
+python do_x1600_nand_dts() {
+    import os
+
+    if d.getVar("MACHINE") != "x1600-aic8800d80-nand":
+        return
+
+    S = d.getVar("S")
+    up = d.getVar("UNPACKDIR")
+    relsrc = "arch/mips/boot/dts/ingenic/x1600-aic8800d80-nand.dts"
+    src = os.path.join(up, relsrc)
+    dst = os.path.join(S, relsrc)
+
+    with open(src) as fh:
+        dts = fh.read()
+    dts = dts.replace("@C2A_APPEND@", d.getVar("C2A_APPEND") or "")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(dst, "w") as fh:
+        fh.write(dts)
+
+    # Kconfig board option, inside the "Machine type" choice.
+    kcfg = os.path.join(S, "arch/mips/ingenic/Kconfig")
+    with open(kcfg) as fh:
+        kc = fh.read()
+    if "config X1600_AX1800M_NAND" not in kc:
+        stanza = (
+            'config X1600_AX1800M_NAND\n'
+            '\tbool "Carlinkit Mini Ultra AX1800M, SPI-NAND (builtin DTB)"\n'
+            '\tselect MACH_X1600\n'
+            '\n'
+        )
+        anc = "config X1830_CU1830_NEO\n"
+        if anc not in kc:
+            bb.fatal("x1600-nand: Kconfig anchor X1830_CU1830_NEO missing")
+        kc = kc.replace(anc, stanza + anc, 1)
+        with open(kcfg, "w") as fh:
+            fh.write(kc)
+
+    # Makefile dtb target (builtin DTB is linked from dtb-y).
+    mkf = os.path.join(S, "arch/mips/boot/dts/ingenic/Makefile")
+    with open(mkf) as fh:
+        mk = fh.read()
+    if "x1600-aic8800d80-nand.dtb" not in mk:
+        if not mk.endswith("\n"):
+            mk += "\n"
+        mk += "dtb-$(CONFIG_X1600_AX1800M_NAND)\t+= x1600-aic8800d80-nand.dtb\n"
+        with open(mkf, "w") as fh:
+            fh.write(mk)
+}
+addtask do_x1600_nand_dts after do_patch before do_configure
 
 # Enable ARM32 LTO before the final Anyka patch group.
 SRC_URI:append = " file://arch/arm/0002-arm-enable-catplay-clang-lto.patch"

@@ -1,0 +1,239 @@
+Subject: [PATCH] misc: add Carlinkit AX1800 SPL A/B boot confirmation
+Upstream-Status: Inappropriate [board-specific vendor bootloader protocol]
+
+The AX1800's vendor SPL arms a watchdog and marks CPSPR "pending" before
+booting the OTA-flag slot, and boots the other slot after a reset that
+finds it still pending.  Expose CPSPR read-only by name, plus a confirm
+write that clears it only from "pending", so userspace can confirm a
+healthy boot the way the vendor's ota_clear_flag.sh does with devmem,
+and a boot_other write that stores the SPL's one-shot "CC" value, so a
+running system can hand the next warm reset to the other slot.
+
+diff --color -ruN a/drivers/misc/ax1800-spl-boot.c b/drivers/misc/ax1800-spl-boot.c
+--- /dev/null
++++ b/drivers/misc/ax1800-spl-boot.c
+@@ -0,0 +1,196 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Carlinkit AX1800 (Ingenic X1600, SPI-NAND): the vendor SPL's A/B boot
++ * confirmation, as userspace sees it.
++ *
++ * The SPL keeps its state in the CPM scratch pad CPSPR (0x10000034), which
++ * survives a watchdog reset; CPSPPR (0x10000038) unlocks writes with 0x5a5a
++ * and locks them again with 0xa5a5.  At every reset the SPL reads CPSPR:
++ *
++ *   0x004f5441 ("pending") or 0x4343 ("CC"): print "ota fail!", store
++ *       0x0041544f ("fallback") and boot the slot the OTA flag does NOT
++ *       name, with no watchdog;
++ *   anything else: store 0x004f5441, arm a ~20 s watchdog and boot the
++ *       slot the flag names.
++ *
++ * The vendor userspace confirms a boot by clearing CPSPR.  This driver
++ * offers only the SPL's own two transitions: "state" reads CPSPR by name;
++ * writing 1 to "confirm" clears it when (and only when) it reads
++ * "pending"; writing 1 to "boot_other" stores "CC", so that the next warm
++ * reset boots the slot the OTA flag does not name, once (the vendor's
++ * one-shot trial, used here as the way back to the other firmware).
++ * Nothing else in CPSPR can be changed from here.
++ */
++
++#include <linux/device.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/kstrtox.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++
++#define CPSPR		0x0
++#define CPSPPR		0x4
++
++#define CPSPPR_UNLOCK	0x5a5a
++#define CPSPPR_LOCK	0xa5a5
++
++#define SPL_PENDING	0x004f5441
++#define SPL_FALLBACK	0x0041544f
++#define SPL_CC		0x00004343
++
++struct ax1800_spl_boot {
++	void __iomem *base;
++	u32 at_probe;
++	struct mutex lock;
++};
++
++static const char *ax1800_spl_name(u32 v)
++{
++	switch (v) {
++	case SPL_PENDING:
++		return "pending";
++	case SPL_FALLBACK:
++		return "fallback";
++	case SPL_CC:
++		return "cc";
++	case 0:
++		return "clear";
++	default:
++		return "other";
++	}
++}
++
++static ssize_t state_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct ax1800_spl_boot *sb = dev_get_drvdata(dev);
++	u32 v = readl(sb->base + CPSPR);
++
++	return sysfs_emit(buf, "%s 0x%08x\n", ax1800_spl_name(v), v);
++}
++static DEVICE_ATTR_RO(state);
++
++static ssize_t boot_state_show(struct device *dev,
++			       struct device_attribute *attr, char *buf)
++{
++	struct ax1800_spl_boot *sb = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s 0x%08x\n", ax1800_spl_name(sb->at_probe),
++			  sb->at_probe);
++}
++static DEVICE_ATTR_RO(boot_state);
++
++static ssize_t confirm_store(struct device *dev,
++			     struct device_attribute *attr,
++			     const char *buf, size_t count)
++{
++	struct ax1800_spl_boot *sb = dev_get_drvdata(dev);
++	bool yes;
++	u32 v;
++	int ret;
++
++	ret = kstrtobool(buf, &yes);
++	if (ret)
++		return ret;
++	if (!yes)
++		return -EINVAL;
++
++	mutex_lock(&sb->lock);
++	v = readl(sb->base + CPSPR);
++	if (v == SPL_PENDING) {
++		writel(CPSPPR_UNLOCK, sb->base + CPSPPR);
++		writel(0, sb->base + CPSPR);
++		writel(CPSPPR_LOCK, sb->base + CPSPPR);
++		v = readl(sb->base + CPSPR);
++		dev_info(dev, "boot confirmed (CPSPR now 0x%08x)\n", v);
++	}
++	mutex_unlock(&sb->lock);
++
++	return v == SPL_PENDING ? -EIO : count;
++}
++static DEVICE_ATTR_WO(confirm);
++
++static ssize_t boot_other_store(struct device *dev,
++				struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct ax1800_spl_boot *sb = dev_get_drvdata(dev);
++	bool yes;
++	u32 v;
++	int ret;
++
++	ret = kstrtobool(buf, &yes);
++	if (ret)
++		return ret;
++	if (!yes)
++		return -EINVAL;
++
++	mutex_lock(&sb->lock);
++	writel(CPSPPR_UNLOCK, sb->base + CPSPPR);
++	writel(SPL_CC, sb->base + CPSPR);
++	writel(CPSPPR_LOCK, sb->base + CPSPPR);
++	v = readl(sb->base + CPSPR);
++	mutex_unlock(&sb->lock);
++
++	dev_info(dev, "next warm reset boots the other slot (CPSPR now 0x%08x)\n",
++		 v);
++	return v == SPL_CC ? count : -EIO;
++}
++static DEVICE_ATTR_WO(boot_other);
++
++static struct attribute *ax1800_spl_boot_attrs[] = {
++	&dev_attr_state.attr,
++	&dev_attr_boot_state.attr,
++	&dev_attr_confirm.attr,
++	&dev_attr_boot_other.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(ax1800_spl_boot);
++
++static int ax1800_spl_boot_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ax1800_spl_boot *sb;
++	struct resource *res;
++
++	sb = devm_kzalloc(dev, sizeof(*sb), GFP_KERNEL);
++	if (!sb)
++		return -ENOMEM;
++	mutex_init(&sb->lock);
++
++	/* The CGU owns the CPM block; map the two words without claiming it. */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || resource_size(res) < 8)
++		return -EINVAL;
++	sb->base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!sb->base)
++		return -ENOMEM;
++
++	sb->at_probe = readl(sb->base + CPSPR);
++	platform_set_drvdata(pdev, sb);
++	dev_info(dev, "SPL boot state %s (CPSPR 0x%08x)\n",
++		 ax1800_spl_name(sb->at_probe), sb->at_probe);
++	return 0;
++}
++
++static const struct of_device_id ax1800_spl_boot_of_match[] = {
++	{ .compatible = "carlinkit,ax1800-spl-boot" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ax1800_spl_boot_of_match);
++
++static struct platform_driver ax1800_spl_boot_driver = {
++	.probe = ax1800_spl_boot_probe,
++	.driver = {
++		.name = "ax1800-spl-boot",
++		.of_match_table = ax1800_spl_boot_of_match,
++		.dev_groups = ax1800_spl_boot_groups,
++	},
++};
++module_platform_driver(ax1800_spl_boot_driver);
++
++MODULE_DESCRIPTION("Carlinkit AX1800 SPL A/B boot confirmation (CPSPR)");
++MODULE_LICENSE("GPL");
+diff --color -ruN a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -568,6 +568,16 @@
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config AX1800_SPL_BOOT
++	tristate "Carlinkit AX1800 SPL A/B boot confirmation"
++	depends on MACH_X1600 || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	help
++	  Exposes the Carlinkit AX1800 vendor SPL's boot-confirmation scratch
++	  pad (CPSPR) in sysfs, so userspace can confirm a boot of the slot
++	  the SPL is trying, as the vendor firmware does, or hand the next
++	  warm reset to the other slot once.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --color -ruN a/drivers/misc/Makefile b/drivers/misc/Makefile
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,4 @@
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-$(CONFIG_AX1800_SPL_BOOT)	+= ax1800-spl-boot.o
