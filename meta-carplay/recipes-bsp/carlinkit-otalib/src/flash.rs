@@ -96,6 +96,11 @@ impl Flash {
     }
 
     pub fn write(&self, offset: usize, data: &[u8]) -> Result<(), &'static str> {
+        // The whole-flash writer assumes a 16 MiB NOR map. On the AX1800 NAND
+        // /dev/mtdblock0..3 are the vendor SPL, slot A and slot B's kernel.
+        if crate::boot::boot_confirm::BootConfirm::available() {
+            return Err("whole-flash writes are never allowed on the AX1800 NAND");
+        }
         if offset + data.len() > FLASH_SIZE {
             return Err("write exceeds flash size");
         }
@@ -238,6 +243,10 @@ impl Flash {
 
     /// Wipe 128KB at offset 0 to softbrick the device (forced USB boot for easier development)
     pub fn softbrick(&self) -> Result<(), &'static str> {
+        // AX1800 SPI-NAND: mtd0 is the vendor SPL, the only boot path there is.
+        if crate::boot::boot_confirm::BootConfirm::available() {
+            return Err("softbrick is never allowed on the AX1800 NAND");
+        }
         if !BootParams::load().fel_reboot_via_softbrick && !Self::is_ultra() {
             return Err("softbrick is not enabled for this device");
         }

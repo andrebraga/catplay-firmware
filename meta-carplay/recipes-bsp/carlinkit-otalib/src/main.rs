@@ -37,6 +37,9 @@ var hwid/layout/radio - dump HWID, flash layout type or radio ID for bash script
 Carlinkit Mini Ultra commands:
 mini_pack <outfile> <xImage> <rootfs.squashfs> - create OTA binary
 mini_unpack <infile> <outfolder> - split OTA file into sections 
+confirm - (AX1800 NAND) vouch for this boot so the SPL A/B trial is confirmed
+boot_other - (AX1800 NAND) reboot once into the other slot (e.g. the vendor firmware)
+boot_status - (AX1800 NAND) print the SPL boot-confirm state to the console
 web [port] - run property HTTP server in background (GUI: /, API: GET /props, GET/PUT /prop/<name>)
 ";
 
@@ -336,6 +339,12 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             println!("Done");
         }
         "usboot" => {
+            if carlinkit_otalib::boot::boot_confirm::BootConfirm::available() {
+                // No USB-boot path exists here; the vendor SPL in mtd0 is the
+                // only way in, and must never be touched.
+                println!("usboot is not available on the AX1800 NAND; use boot_other");
+                return 1;
+            }
             if BootParams::load().fel_reboot_via_softbrick {
                 println!("Preparing USB boot via softbrick");
                 flash.softbrick().unwrap();
@@ -384,6 +393,36 @@ pub unsafe extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             };
             RecoveryGadget::start_best_effort(&hardware.main_udc, &hardware.main_role_switch);
             println!("... recovery gadget was started if possible");
+        }
+        "boot_other" => {
+            if let Err(err) = carlinkit_otalib::boot::boot_confirm::BootConfirm::boot_other() {
+                println!("boot_other: {err}");
+                return 1;
+            }
+        }
+        "confirm" => match carlinkit_otalib::boot::boot_confirm::BootConfirm::manual_confirm() {
+            Ok(()) => {
+                println!("Boot vouched for; the feeder confirms it within a second");
+            }
+            Err(err) => {
+                println!("{err}");
+                return 1;
+            }
+        },
+        "boot_status" => {
+            for path in [
+                "/tmp/boot_confirm",
+                "/sys/bus/platform/devices/10000034.spl-boot/boot_state",
+                "/sys/bus/platform/devices/10000034.spl-boot/state",
+            ] {
+                let mut buf = [0u8; 128];
+                let text = SmallFd::open_readonly(path)
+                    .and_then(|fd| fd.read(&mut buf))
+                    .ok()
+                    .and_then(|n| core::str::from_utf8(&buf[..n]).ok())
+                    .unwrap_or("(unavailable)\n");
+                println!("{path}: {}", text.trim_end());
+            }
         }
         "ultraboot" => {
             BootUltra::boot_early();
