@@ -4,7 +4,7 @@
 
 This page covers the AX1800M revision of the Wooboobox M11, also sold as Carlinkit Mini Ultra. It pairs an Ingenic X1600EN with an AIC8800 radio and has 16 MiB of NOR flash.
 
-The older AX1800 revision has NAND flash and is not supported by this flashing package. Carlinkit has also sold devices under the Mini Ultra name with different hardware. Check the hardware and original firmware before flashing; the product name alone is not enough.
+The older AX1800 revision uses SPI-NAND flash and a separate install path described in [AX1800 (SPI-NAND)](#ax1800-spi-nand) below; the flashing wizard only supports the NOR revision. Carlinkit has also sold devices under the Mini Ultra name with different hardware. Check the hardware and original firmware before flashing; the product name alone is not enough.
 
 For the original firmware path below, the device should broadcast a `VehiConn_*` hotspot. Some newer units use different firmware and are not supported by that path.
 
@@ -90,6 +90,50 @@ You can select a different image with `--fw PATH`. Use `--no-flash` to stop afte
 ### After flashing
 
 The device reboots into CatPlay. Its Wi-Fi networks are `C2A_AP` and `C2A_P2P`; the password is `lovec@ts`. SSH is available at `root@192.168.50.2` over the device Wi-Fi. You will need to pair your phone again.
+
+## AX1800 (SPI-NAND)
+
+The older AX1800 revision ships with SPI-NAND (Ingenic X1600, GigaDevice-class `0xD8:0x91` part) and a seven-partition A/B layout: the vendor SPL and U-Boot in mtd0, two kernel+rootfs slots (A in mtd1/mtd2, B in mtd3/mtd4), an OTA slot flag in mtd5 and the writable UBIFS userdata in mtd6. Its SPL is the only boot path; there is no USB boot or recovery mode, so the flashing wizard does not apply and the vendor firmware in slot B must be kept as the rollback.
+
+CatPlay for this revision is built as machine `x1600-aic8800d80-nand`. Its kernel carries a builtin DTB and is wrapped as a legacy uImage; the bundle keeps the vendor SPL untouched, writes CatPlay into the inactive slot A and changes the OTA flag only after a healthy trial.
+
+Unpack the `x1600-aic8800d80-nand` firmware bundle and pack an install bundle from its directory:
+
+```console
+$ mkdir install
+$ ./tools/mkbundle.sh vmlinuz.bin x1600-aic8800d80-nand.initrd.bin install
+```
+
+While the dongle runs the vendor firmware (slot B), connect the computer to its `VehiConn_*` hotspot (the vendor password is `12345678`) and start `adbd` on the dongle:
+
+```console
+$ curl -X POST --data 'x' 'http://192.168.50.100/cgi-bin/submition.cgi?filename=a;adbd&' >/dev/null 2>&1 &
+$ sleep 2
+$ adb connect 192.168.50.100:5555
+```
+
+The `curl` connection is dropped by the server after starting `adbd`, so an HTTP error is expected. Push the bundle and run the one-shot trial install:
+
+```console
+$ adb shell 'rm -rf /tmp/cpb; mkdir -p /tmp/cpb'
+$ adb push install/. /tmp/cpb/
+$ adb shell 'chmod +x /tmp/cpb/*.sh; sh /tmp/cpb/ax1800-trial-install.sh /tmp/cpb'
+```
+
+The script checks the vendor partition table, writes and reads back mtd1 and mtd2 with the vendor's own `flash_erase`/`nandwrite`, then sets CPSPR to `0x4343` and resets through the watchdog. The SPL prints `ota fail!` and boots slot A once without touching the OTA flag.
+
+After the trial, `C2A_AP` appears (password `lovec@ts`) and CatPlay reports `trial-ok` from `carlinkit_otalib boot_status` after about five and a half minutes of healthy operation (CatPlay daemon, Wi-Fi radio and USB role in order). If it never becomes healthy, CatPlay stops feeding its watchdog and the SPL returns to the vendor firmware in slot B. If it hangs before userspace, unplug and replug the dongle to boot slot B again. Every reset or power cycle after the trial boots slot B until the flag is committed.
+
+To make CatPlay the default slot, return to the vendor firmware (replug or power-cycle), reconnect `adbd` as above, push `slotA.expect` and `ax1800-set-slot.sh`, and commit after the script re-verifies all of slot A:
+
+```console
+$ adb push install/slotA.expect install/ax1800-set-slot.sh /tmp/cpb/
+$ adb shell 'cd /tmp/cpb && sh ax1800-set-slot.sh A slotA.expect && reboot'
+```
+
+Once committed, every boot of slot A must prove itself healthy again; a failed boot is returned to slot B by the SPL. The vendor firmware leaves the OTA flag pointing at slot A, so run `sh ax1800-set-slot.sh B` in slot B if you want to stay on the vendor firmware. From a running CatPlay, `carlinkit_otalib boot_other` reboots once into slot B.
+
+Do not write mtd0, slot B or the vendor userdata manually. The install and commit scripts refuse to proceed unless the board runs the vendor firmware in slot B with the expected partition table, and CatPlay's kernel marks mtd0, mtd3, mtd4 and the vendor files as read-only.
 
 ## Capturing logs
 
